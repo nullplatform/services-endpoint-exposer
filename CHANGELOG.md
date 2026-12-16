@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.1](https://github.com/nullplatform/services-endpoint-exposer/compare/v2.2.0...v2.2.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **deps:** bump nullplatform/scopes/worker-bridge from 2.0.7 to 2.0.9 ([#74](https://github.com/nullplatform/services-endpoint-exposer/issues/74)) ([9e24b19](https://github.com/nullplatform/services-endpoint-exposer/commit/9e24b19fddf23af2e5b19f302aa6fc64f4a2a0d6))
+
 ## [2.2.0](https://github.com/nullplatform/services-endpoint-exposer/compare/v2.1.1...v2.2.0) (2026-11-19)
 
 
