@@ -20,8 +20,13 @@ source "$SERVICE_PATH/scripts/azure-apim/lib/routes"
 
 : "${LINK_ID:?LINK_ID is required}"
 validate_name
-API_URL=$(echo "$STORED" | jq -r '.api_url // empty')
-[ -n "$API_URL" ] || die "service $SERVICE_ID has no API yet; wait for its creation to finish"
+# Where the service's API answers: its domain and base path, the attributes the service
+# specification declares (the platform keeps no other).
+DOMAIN_NAME=$(echo "$STORED" | jq -r '.domain_name // ""' | tr '[:upper:]' '[:lower:]')
+BASE_PATH=$(normalize_path "$(echo "$STORED" | jq -r '.base_path // ""')")
+[ -n "$DOMAIN_NAME" ] && [ -n "$BASE_PATH" ] ||
+  die "service $SERVICE_ID has no domain_name and base_path: links only expose paths on a service created with INGRESS_TYPE=azure-apim"
+API_URL="https://$DOMAIN_NAME/$BASE_PATH"
 
 read_link
 # The routes this action carries, else the ones the link has.

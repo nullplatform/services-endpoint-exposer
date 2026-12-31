@@ -11,7 +11,7 @@ API="orders-5d1e7c2a"
 
 setup() {
   helper_setup
-  service_fixture '{"domain_name":"apim-example.azure-api.net","visibility":"private","base_path":"orders/v1","auth_type":"none","api_url":"https://apim-example.azure-api.net/orders/v1","api_name":"orders-5d1e7c2a"}'
+  service_fixture '{"domain_name":"apim-example.azure-api.net","visibility":"private","base_path":"orders/v1"}'
   fixture scopes.json "{\"results\":[$(scope 101 main main-orders.internal.example.com),$(scope 102 canary canary-orders.internal.example.com inactive)]}"
 }
 
@@ -180,11 +180,11 @@ setup() {
   no_tofu_run
 }
 
-@test "link: refused while the service has no API" {
+@test "link: refused on a service without a domain and a base path" {
   service_fixture '{}'
   link_action create link_apply '{"routes":[{"path":"/orders","scope":"main"}]}'
   [ "$status" -ne 0 ]
-  [[ "$output" == *"has no API yet"* ]]
+  [[ "$output" == *"has no domain_name and base_path"* ]]
   [ ! -f "$FIXTURES/patch.json" ]
   no_tofu_run
 }

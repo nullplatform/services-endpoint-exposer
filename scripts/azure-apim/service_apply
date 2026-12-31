@@ -79,16 +79,15 @@ run_tofu api "$SERVICE_ID/api" apply "$VARS" ${IMPORTS[@]+"${IMPORTS[@]}"}
 
 API_URL=$(tofu -chdir="$TOFU_WORK_DIR" output -raw api_url)
 
-# The same attributes the Istio workflows store, plus where the API answers.
+# The same attributes the Istio workflows store. The platform keeps the ones the
+# specification declares, so nothing else is relied on: the links derive the URL of the
+# API from the domain and the base path.
 ATTRIBUTES=$(jq -n \
   --arg domain_name "$DOMAIN_NAME" \
   --arg visibility "$VISIBILITY" \
   --arg base_path "$BASE_PATH" \
   --arg auth_type "$AUTH_TYPE" \
-  --arg api_url "$API_URL" \
-  --arg api_name "$API_NAME" \
-  '{domain_name: $domain_name, visibility: $visibility, base_path: $base_path,
-    auth_type: $auth_type, api_url: $api_url, api_name: $api_name}')
+  '{domain_name: $domain_name, visibility: $visibility, base_path: $base_path, auth_type: $auth_type}')
 np service patch --id "$SERVICE_ID" --body "$(jq -n --argjson attrs "$ATTRIBUTES" '{attributes: $attrs}')" >/dev/null
 # Also the results of this action, so its parameters do not replace what was stored.
 np service action update --results "$ATTRIBUTES" >/dev/null

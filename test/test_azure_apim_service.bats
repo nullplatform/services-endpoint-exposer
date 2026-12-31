@@ -8,7 +8,7 @@
 load azure_apim_helper
 
 NEW='{"domain_name":"apim-example.azure-api.net","visibility":"private","base_path":"orders/v1"}'
-CREATED='{"domain_name":"apim-example.azure-api.net","visibility":"private","base_path":"orders/v1","auth_type":"none","api_url":"https://apim-example.azure-api.net/orders/v1","api_name":"orders-5d1e7c2a"}'
+CREATED='{"domain_name":"apim-example.azure-api.net","visibility":"private","base_path":"orders/v1","auth_type":"none"}'
 
 setup() {
   helper_setup
@@ -27,8 +27,10 @@ setup() {
   [ "$(api_vars apply .subscription_required)" = "true" ]
   [ "$(api_vars apply .product_id)" = "" ]
   [ "$(stored '"\(.domain_name) \(.visibility) \(.base_path) \(.auth_type)"')" = "apim-example.azure-api.net private orders/v1 none" ]
-  [ "$(stored .api_url)" = "https://apim-example.azure-api.net/orders/v1" ]
-  [ "$(jq -r .api_name "$FIXTURES/service-results.json")" = "orders-5d1e7c2a" ]
+  [ "$(stored 'keys | join(",")')" = "auth_type,base_path,domain_name,visibility" ]
+  [ "$(jq -c . "$FIXTURES/service-results.json")" = "$(jq -c .attributes "$FIXTURES/service-patch.json")" ]
+  [ "$(api_vars apply .gateway_url)" = "https://apim-example.azure-api.net" ]
+  [[ "$output" == *"API orders-5d1e7c2a at https://apim-example.azure-api.net/orders/v1"* ]]
   not_logged '^import '
   [ ! -f "$FIXTURES/scope-list-application" ]
 }
@@ -37,7 +39,7 @@ setup() {
   service_action create service_apply '{"domain_name":"API.Example.com","visibility":"private","base_path":"/orders/"}'
   [ "$status" -eq 0 ]
   [ "$(api_vars apply .path)" = "orders" ]
-  [ "$(stored .api_url)" = "https://api.example.com/orders" ]
+  [[ "$output" == *"at https://api.example.com/orders;"* ]]
 }
 
 @test "create: a domain the gateway does not answer on is refused" {
@@ -66,7 +68,7 @@ setup() {
   export APIM_GATEWAY_URL="https://edge.example.com/"
   service_action create service_apply '{"domain_name":"edge.example.com","visibility":"public","base_path":"orders"}'
   [ "$status" -eq 0 ]
-  [ "$(stored .api_url)" = "https://edge.example.com/orders" ]
+  [[ "$output" == *"at https://edge.example.com/orders;"* ]]
 }
 
 @test "create: without a domain, a base path, or with inline routes, nothing is asked of Azure" {
@@ -226,7 +228,7 @@ setup() {
   service_fixture "$CREATED"
   service_action read read
   [ "$status" -eq 0 ]
-  [ "$(jq -r '"\(.domain_name) \(.base_path) \(.api_url)"' "$FIXTURES/service-results.json")" = "apim-example.azure-api.net orders/v1 https://apim-example.azure-api.net/orders/v1" ]
+  [ "$(jq -r '"\(.domain_name) \(.base_path) \(.visibility)"' "$FIXTURES/service-results.json")" = "apim-example.azure-api.net orders/v1 private" ]
 }
 
 @test "entrypoints: INGRESS_TYPE=azure-apim has a workflow for every action, each running a script that exists" {
