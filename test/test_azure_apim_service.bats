@@ -177,6 +177,13 @@ setup() {
   not_logged 'azurerm_api_management_backend'
 }
 
+@test "delete: fails when the API is still in the instance afterwards" {
+  apis_fixture apis-after.json orders-5d1e7c2a=orders/v1
+  service_action delete service_delete
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"API orders-5d1e7c2a is still in apim-example"* ]]
+}
+
 @test "delete: refused while applications are linked" {
   service_fixture "$CREATED"
   fixture links.json '{"results":[{"id":"link-1","status":"active","name":"app"}]}'

@@ -248,6 +248,51 @@ setup() {
   no_tofu_run
 }
 
+@test "link-update: an import that fails for anything but an absent resource stops the action" {
+  operations_fixture "$LINK8-get-orders-00000000=GET=/orders"
+  echo "Error: Cannot import non-existent remote object" >"$FIXTURES/import-error"
+  link_action update link_apply '{"routes":[{"path":"/orders","methods":["GET"],"scope":"main"}]}'
+  [ "$status" -eq 0 ]
+  rm "$FIXTURES/tofu.log"
+  echo "Error: retrieving Operation: unexpected status 403 (403 Forbidden) with error: AuthorizationFailed" >"$FIXTURES/import-error"
+  link_action update link_apply '{"routes":[{"path":"/orders","methods":["GET"],"scope":"main"}]}'
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"could not import azurerm_api_management"*"nothing was changed"*"AuthorizationFailed"* ]]
+  no_tofu_run
+}
+
+@test "link-update: an operation of the link that outlives the apply fails the action" {
+  fixture operations-after.json "{\"value\":[{\"name\":\"$LINK8-get-old-11111111\",\"properties\":{\"method\":\"GET\",\"urlTemplate\":\"/old\"}},{\"name\":\"aaaaaaaa-get-x-00000000\",\"properties\":{\"method\":\"GET\",\"urlTemplate\":\"/x\"}}]}"
+  link_action update link_apply '{"routes":[{"path":"/orders","methods":["GET"],"scope":"main"}]}'
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"still in API $API: $LINK8-get-old-11111111."* ]]
+  [ ! -f "$FIXTURES/patch.json" ]
+}
+
+@test "unlink: fails when something of the link is still in Azure afterwards" {
+  operations_fixture "$LINK8-get-orders-11111111=GET=/orders"
+  cp "$FIXTURES/operations.json" "$FIXTURES/operations-after.json"
+  link_action delete link_delete
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"the link still has resources in apim-example: $LINK8-get-orders-11111111"* ]]
+}
+
+@test "tofu: the providers are locked in the repository and init may not change them" {
+  link_action create link_apply '{"routes":[{"path":"/orders","methods":["GET"],"scope":"main"}]}'
+  [ "$status" -eq 0 ]
+  grep -q -- "-lockfile=readonly" "$FIXTURES/tofu-init.log"
+  for module in api link; do
+    lock="$BATS_TEST_DIRNAME/../tofu/azure-apim/$module/.terraform.lock.hcl"
+    [ "$(grep -c '"h1:' "$lock")" -ge 2 ]
+    grep -q 'registry.opentofu.org/hashicorp/azurerm' "$lock"
+  done
+  rm "$SERVICE_PATH/tofu/azure-apim/link/.terraform.lock.hcl" "$FIXTURES/tofu.log"
+  link_action create link_apply '{"routes":[{"path":"/orders","methods":["GET"],"scope":"main"}]}'
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"the providers cannot be verified"* ]]
+  no_tofu_run
+}
+
 @test "spec: the link specification is the one the Istio workflows use, unchanged" {
   run jq -e '.attributes.schema as $s | ($s.required == ["routes"])
     and ($s.properties.routes.items.required == ["path"])

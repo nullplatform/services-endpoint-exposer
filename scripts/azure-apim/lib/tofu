@@ -34,10 +34,13 @@ run_tofu() {
   rm -rf "$work"
   mkdir -p "$work"
   cp "$SERVICE_PATH/tofu/azure-apim/$module"/*.tf "$work/"
+  # The providers are the ones the repository locked, by hash: init refuses any other.
+  cp "$SERVICE_PATH/tofu/azure-apim/$module/.terraform.lock.hcl" "$work/" ||
+    die "tofu/azure-apim/$module has no .terraform.lock.hcl: the providers cannot be verified"
   echo "$vars" >"$work/terraform.tfvars.json"
   chmod 600 "$work/terraform.tfvars.json"
 
-  local init_args=(-input=false -no-color)
+  local init_args=(-input=false -no-color -lockfile=readonly)
   if [ -n "${AZURE_TFSTATE_STORAGE_ACCOUNT:-}" ] && [ -n "${AZURE_TFSTATE_CONTAINER:-}" ]; then
     printf 'terraform {\n  backend "azurerm" {}\n}\n' >"$work/backend.tf"
     init_args+=(
@@ -66,16 +69,24 @@ run_tofu() {
 
   tofu -chdir="$work" init "${init_args[@]}"
 
-  local pair addr id in_state
+  local pair addr id in_state out
   in_state=$(tofu -chdir="$work" state list 2>/dev/null || true)
   for pair in "$@"; do
     addr="${pair%%=*}"
     id="${pair#*=}"
     if ! grep -qxF "$addr" <<<"$in_state"; then
-      if tofu -chdir="$work" import -no-color -input=false "$addr" "$id" >/dev/null 2>&1; then
+      if out=$(tofu -chdir="$work" import -no-color -input=false "$addr" "$id" 2>&1); then
         echo "Imported into the state: $addr"
-      else
+      elif grep -qiE 'Cannot import non-existent remote object|Configuration for import target does not exist|resource address .* does not exist in the configuration' <<<"$out"; then
+        # Nothing to adopt: the resource is not in Azure, or this run no longer asks for it.
+        # What a run leaves behind is checked by its caller once it ends.
         echo "Not imported (absent in Azure, or no longer in the configuration): $addr"
+      else
+        # Anything else (no rights, throttling, a network error) says nothing about the
+        # resource: going on would create or destroy without it in the state.
+        echo "ERROR: could not import $addr; nothing was changed:" >&2
+        printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -5 >&2
+        exit 1
       fi
     fi
   done

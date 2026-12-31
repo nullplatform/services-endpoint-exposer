@@ -41,4 +41,11 @@ while IFS= read -r import; do
 done < <(link_imports "$OWN" '{}' '[]')
 
 run_tofu link "$SERVICE_ID/links/$LINK_ID" destroy "$(link_vars "$BACKENDS" "$OPERATIONS")" ${IMPORTS[@]+"${IMPORTS[@]}"}
+# Confirmed in Azure: a link reported as removed whose paths still answer would be worse
+# than a failed unlink.
+LEFT_OPERATIONS=$(list_operations | jq -c '[.[].name]') || die "the unlink ran, but the operations of API $API_NAME could not be listed to confirm it; run the action again"
+LEFT_BACKENDS=$(list_backends) || die "the unlink ran, but the backends of $APIM_NAME could not be listed to confirm it; run the action again"
+LEFT=$(own_identifiers "$LEFT_OPERATIONS" "$LEFT_BACKENDS" | jq -r '(.operations + .backends) | join(", ")')
+[ -z "$LEFT" ] || die "the link still has resources in $APIM_NAME: $LEFT. Run the action again"
+
 echo "Link $LINK_ID removed: $(echo "$OWN" | jq '.operations | length') operation(s) and $(echo "$OWN" | jq '.backends | length') backend(s) of API $API_NAME"

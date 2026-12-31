@@ -56,6 +56,12 @@ fi
 
 run_tofu link "$SERVICE_ID/links/$LINK_ID" apply "$(link_vars "$BACKENDS" "$OPERATIONS")" ${IMPORTS[@]+"${IMPORTS[@]}"}
 
+# After a lost state an operation the link no longer asks for is not destroyed by the
+# apply: its path would keep answering. Checked in Azure, not assumed.
+LEFT=$(list_operations) || die "the routes were applied, but the operations of API $API_NAME could not be listed to confirm it; run the action again"
+STALE=$(own_identifiers "$(echo "$LEFT" | jq -c '[.[].name]')" '[]' | jq -r --argjson wanted "$OPERATIONS" '(.operations - [$wanted[].id]) | join(", ")')
+[ -z "$STALE" ] || die "operations of this link that it no longer asks for are still in API $API_NAME: $STALE. Their paths still answer; run the action again, or remove them from the instance"
+
 # The same attributes the Istio workflows store on a link.
 ATTRS=$(jq -nc \
   --argjson routes "$ROUTES" \

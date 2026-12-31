@@ -7,6 +7,8 @@ set -euo pipefail
 source "$SERVICE_PATH/scripts/azure-apim/lib/context"
 # shellcheck source=lib/tofu
 source "$SERVICE_PATH/scripts/azure-apim/lib/tofu"
+# shellcheck source=lib/arm
+source "$SERVICE_PATH/scripts/azure-apim/lib/arm"
 
 validate_name
 
@@ -28,4 +30,8 @@ VARS=$(jq -n \
 
 run_tofu api "$SERVICE_ID/api" destroy "$VARS" \
   "azurerm_api_management_api.this=$API_ID;rev=1"
+# Confirmed in Azure before the service is reported as deleted.
+APIS=$(list_apis) || die "the delete ran, but the APIs of $APIM_NAME could not be listed to confirm it; run the action again"
+jq -e --arg own "$API_NAME" 'all(.[]; (.name | ascii_downcase) != ($own | ascii_downcase))' <<<"$APIS" >/dev/null ||
+  die "API $API_NAME is still in $APIM_NAME. Run the action again"
 echo "Deleted API $API_NAME from $APIM_NAME"

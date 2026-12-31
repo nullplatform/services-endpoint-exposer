@@ -5,7 +5,8 @@
 # outputs from those variables. A plan deletes the addresses listed in $FIXTURES/plan-deletes.
 # curl stands for Azure: it answers the token request, and the list of the instance's APIs
 # from $FIXTURES/apis.json (no API without it; a nextLink is followed to apis-<page>.json),
-# and records each call, with what it got on stdin, in $FIXTURES/curl.log.
+# and records each call, with what it got on stdin, in $FIXTURES/curl.log. After a tofu run
+# the lists come from <name>-after.json (empty without it): what Azure holds once it ended.
 
 helper_setup() {
   export SERVICE_PATH="$BATS_TEST_TMPDIR/service"
@@ -68,7 +69,10 @@ case "${2:-}" in
   show)
     jq -Rsc '{resource_changes: [split("\n")[] | select(. != "") | {address: ., change: {actions: ["delete", "create"]}}]}' \
       "$FIXTURES/plan-deletes" 2>/dev/null || echo '{}' ;;
-  import) echo "import ${*: -2:1} ${*: -1}" >>"$FIXTURES/tofu.log" ;;
+  init) echo "init $module $*" >>"$FIXTURES/tofu-init.log" ;;
+  import)
+    if [ -f "$FIXTURES/import-error" ]; then cat "$FIXTURES/import-error"; exit 1; fi
+    echo "import ${*: -2:1} ${*: -1}" >>"$FIXTURES/tofu.log" ;;
   apply | destroy) echo "$2 $module $(jq -c . "$vars")" >>"$FIXTURES/tofu.log" ;;
   output)
     gateway=$(jq -r 'if .gateway_url != "" then .gateway_url else "https://\(.api_management_name).azure-api.net" end' "$vars")
@@ -83,6 +87,14 @@ STUB
 #!/bin/bash
 url="${*: -1}"
 echo "curl $* <<< $(cat)" >>"$FIXTURES/curl.log"
+# Once tofu ran, the lists are what Azure holds afterwards: <name>-after.json, or nothing.
+list() {
+  if grep -qE '^(apply|destroy) ' "$FIXTURES/tofu.log" 2>/dev/null; then
+    cat "$FIXTURES/$1-after.json" 2>/dev/null || echo '{"value":[]}'
+  else
+    cat "$FIXTURES/$1.json" 2>/dev/null || echo '{"value":[]}'
+  fi
+}
 case "$url" in
   https://login.microsoftonline.com/*/oauth2/v2.0/token)
     if [ -f "$FIXTURES/token-denied" ]; then echo '{"error":"invalid_client","error_description":"denied"}'; else echo '{"access_token":"arm-token"}'; fi ;;
@@ -91,15 +103,15 @@ case "$url" in
     cat "$FIXTURES/instance.json" 2>/dev/null || echo '{"properties":{"gatewayUrl":"https://apim-example.azure-api.net","virtualNetworkType":"Internal","hostnameConfigurations":[{"type":"Proxy","hostName":"apim-example.azure-api.net"},{"type":"Proxy","hostName":"api.example.com"},{"type":"Management","hostName":"mgmt.example.com"}]}}' ;;
   https://management.azure.com/*/backends\?api-version=*)
     if [ -f "$FIXTURES/backends-forbidden" ]; then echo '{"error":{"code":"AuthorizationFailed","message":"no rights"}}'; exit 22; fi
-    cat "$FIXTURES/backends.json" 2>/dev/null || echo '{"value":[]}' ;;
+    list backends ;;
   https://management.azure.com/*/operations\?api-version=*)
     if [ -f "$FIXTURES/operations-forbidden" ]; then echo '{"error":{"code":"AuthorizationFailed","message":"no rights"}}'; exit 22; fi
-    cat "$FIXTURES/operations.json" 2>/dev/null || echo '{"value":[]}' ;;
+    list operations ;;
   https://management.azure.com/*/apis\?*page=*)
     cat "$FIXTURES/apis-${url##*page=}.json" ;;
   https://management.azure.com/*/apis\?api-version=*)
     if [ -f "$FIXTURES/apis-forbidden" ]; then echo '{"error":{"code":"AuthorizationFailed","message":"no rights"}}'; exit 22; fi
-    cat "$FIXTURES/apis.json" 2>/dev/null || echo '{"value":[]}' ;;
+    list apis ;;
   *) echo "unexpected curl $url" >&2; exit 1 ;;
 esac
 STUB
