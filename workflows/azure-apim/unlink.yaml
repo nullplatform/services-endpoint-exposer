@@ -1,0 +1,4 @@
+steps:
+  - name: "delete link resources"
+    type: script
+    file: "$SERVICE_PATH/scripts/azure-apim/link_delete"

@@ -1,0 +1,95 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# create / update with INGRESS_TYPE=azure-apim: the service is one API of the configured
+# API Management instance, on the service's domain and under its base path. The API is
+# created empty: each link adds the paths of one application to it.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/azure-apim/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/azure-apim/lib/tofu"
+# shellcheck source=lib/api
+source "$SERVICE_PATH/scripts/azure-apim/lib/api"
+# shellcheck source=lib/arm
+source "$SERVICE_PATH/scripts/azure-apim/lib/arm"
+
+validate_name
+
+DOMAIN_NAME=$(param_text domain_name | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+VISIBILITY=$(param_text visibility)
+VISIBILITY="${VISIBILITY:-public}"
+BASE_PATH=$(normalize_path "$(param_text base_path)")
+
+[ -n "$DOMAIN_NAME" ] || die "domain_name is required"
+[[ "${#DOMAIN_NAME}" -le 253 && "$DOMAIN_NAME" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
+  die "domain_name '$DOMAIN_NAME' is not a valid hostname (e.g. api.example.com, no wildcards)"
+[[ "$VISIBILITY" =~ ^(public|private)$ ]] || die "visibility must be 'public' or 'private', got: '$VISIBILITY'"
+[ "$(param routes | jq 'if type == "array" then length else 0 end')" -eq 0 ] ||
+  die "routes declared on the service are not supported with INGRESS_TYPE=azure-apim: link each application to expose its paths"
+validate_path "$BASE_PATH"
+
+# The gateway answers every API on every one of its hostnames, so the domain is not
+# created here: it has to be one the gateway already answers on (its own, or a custom
+# domain of the instance), or the entry point the platform put in front of it.
+INSTANCE=$(instance_info) || die "could not check the domain against the instance $APIM_NAME; nothing was changed"
+FRONT_HOST=$(printf '%s' "$GATEWAY_URL" | sed -E 's#^https?://##; s#/.*$##' | tr '[:upper:]' '[:lower:]')
+if [ "$DOMAIN_NAME" != "$FRONT_HOST" ]; then
+  jq -e --arg d "$DOMAIN_NAME" '.hostnames | index($d)' <<<"$INSTANCE" >/dev/null ||
+    die "domain_name '$DOMAIN_NAME' is not a hostname of the gateway of $APIM_NAME ($(jq -r '.hostnames | join(", ")' <<<"$INSTANCE")${FRONT_HOST:+, or $FRONT_HOST}). Add it to the instance as a custom domain first"
+  # Behind another entry point the visibility is that entry point's, and is not checked.
+  EXPECTED=public
+  [ "$(jq -r '.internal' <<<"$INSTANCE")" != "true" ] || EXPECTED=private
+  [ "$VISIBILITY" = "$EXPECTED" ] ||
+    die "visibility '$VISIBILITY' does not match the gateway of $APIM_NAME, which is $EXPECTED: choose $EXPECTED"
+fi
+
+# Last, so that nothing else is asked of Azure for a request refused anyway.
+APIS=$(list_apis) || die "could not check the base path against the other APIs of $APIM_NAME; nothing was changed"
+assert_path_free "$BASE_PATH" "$APIS"
+
+echo "service=$SERVICE_ID action=$ACTION_TYPE instance=$APIM_NAME api=$API_NAME domain=$DOMAIN_NAME visibility=$VISIBILITY base_path=$BASE_PATH product=${PRODUCT:-none} subscription_required=$SUBSCRIPTION_REQUIRED"
+
+VARS=$(jq -n \
+  --arg subscription_id "$SUBSCRIPTION_ID" \
+  --arg resource_group_name "$RESOURCE_GROUP" \
+  --arg api_management_name "$APIM_NAME" \
+  --arg api_name "$API_NAME" \
+  --arg display_name "${SERVICE_NAME:-$SERVICE_SLUG}" \
+  --arg path "$BASE_PATH" \
+  --arg product_id "$PRODUCT" \
+  --argjson subscription_required "$SUBSCRIPTION_REQUIRED" \
+  --arg gateway_url "https://$DOMAIN_NAME" \
+  --arg service_id "$SERVICE_ID" \
+  '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+    api_management_name: $api_management_name, api_name: $api_name, display_name: $display_name,
+    path: $path, product_id: $product_id, subscription_required: $subscription_required,
+    gateway_url: $gateway_url, service_id: $service_id}')
+
+# On update the API already belongs to this service: re-import it if the state was lost,
+# and refuse any change Azure can only make by recreating the API, which would take the
+# operations of every link with it.
+IMPORTS=()
+if [ "$IS_SERVICE_CREATE" = "false" ]; then
+  IMPORTS+=("azurerm_api_management_api.this=$API_ID;rev=1")
+  [ -z "$PRODUCT" ] || IMPORTS+=("azurerm_api_management_product_api.this[0]=$APIM_ID/products/$PRODUCT/apis/$API_NAME")
+  export TOFU_FORBID_REPLACE="azurerm_api_management_api.this"
+fi
+
+run_tofu api "$SERVICE_ID/api" apply "$VARS" ${IMPORTS[@]+"${IMPORTS[@]}"}
+
+API_URL=$(tofu -chdir="$TOFU_WORK_DIR" output -raw api_url)
+
+# The same attributes the Istio workflows store, plus where the API answers.
+ATTRIBUTES=$(jq -n \
+  --arg domain_name "$DOMAIN_NAME" \
+  --arg visibility "$VISIBILITY" \
+  --arg base_path "$BASE_PATH" \
+  --arg auth_type "$AUTH_TYPE" \
+  --arg api_url "$API_URL" \
+  --arg api_name "$API_NAME" \
+  '{domain_name: $domain_name, visibility: $visibility, base_path: $base_path,
+    auth_type: $auth_type, api_url: $api_url, api_name: $api_name}')
+np service patch --id "$SERVICE_ID" --body "$(jq -n --argjson attrs "$ATTRIBUTES" '{attributes: $attrs}')" >/dev/null
+# Also the results of this action, so its parameters do not replace what was stored.
+np service action update --results "$ATTRIBUTES" >/dev/null
+echo "Service results stored: API $API_NAME at $API_URL; link an application to expose its paths on it"

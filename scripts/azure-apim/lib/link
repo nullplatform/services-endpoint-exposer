@@ -1,0 +1,83 @@
+#!/bin/bash
+# Sourced by the link scripts after lib/context.
+
+# Stores <attributes json> on the link, and <results json> (default: the same attributes) as
+# the results of this link action. When the action ends, nullplatform writes its results
+# over the link's attributes, and the results start as the action's parameters: written
+# explicitly, they keep what the worker decided (the access, the identities the link
+# granted) instead of what the form sent.
+store_link_attributes() {
+  local attrs="$1" results="${2:-$1}" out
+  np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$attrs" '{attributes: $attrs}')" >/dev/null ||
+    die "could not write the attributes of link $LINK_ID"
+  [ -n "$ACTION_ID" ] || die "the action id is missing from the context: the attributes of link $LINK_ID cannot be kept"
+  out=$(np link action update --link-id "$LINK_ID" --link-action-id "$ACTION_ID" --results "$results" --format json 2>&1) ||
+    die "could not write the results of action $ACTION_ID of link $LINK_ID, so the action's parameters would replace its attributes: $out"
+}
+
+# Sets LINK (the link, with its attributes), LINK_APPLICATION (the id of the application
+# that links) and LINK_DIMENSIONS. The notification does not always carry the link whole.
+read_link() {
+  local nrn
+  LINK=$(echo "$CONTEXT" | jq -c '.link // {}')
+  nrn=$(echo "$LINK" | jq -r '.entity_nrn // ""')
+  if [[ "$nrn" != *application=* ]]; then
+    LINK=$(np link read --id "$LINK_ID" --format json 2>&1) || die "could not read link $LINK_ID: $LINK"
+    LINK=$(printf '%s' "$LINK" | jq -c '.') || die "could not parse link $LINK_ID"
+    nrn=$(echo "$LINK" | jq -r '.entity_nrn // ""')
+  fi
+  LINK_APPLICATION=$(printf '%s' "$nrn" | jq -Rr 'capture("application=(?<id>[0-9]+)").id // ""')
+  [[ "$LINK_APPLICATION" =~ ^[0-9]+$ ]] ||
+    die "link $LINK_ID does not belong to an application ('${nrn:-no NRN}'): its routes forward to the scopes of the application that links"
+  LINK_DIMENSIONS=$(echo "$LINK" | jq -c '.dimensions // {}')
+  export LINK LINK_APPLICATION LINK_DIMENSIONS
+}
+
+# Sets LINK_PART, the first 8 alphanumerics of the link id: every operation and backend of a
+# link carries it, which is what tells them apart from the ones of the other links.
+set_link_part() {
+  LINK_PART=$(printf '%s' "$LINK_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+  [ "${#LINK_PART}" -eq 8 ] || die "invalid link id '$LINK_ID'"
+  export LINK_PART
+}
+
+# Prints {operations, backends}: of <operation names json> and <backend names json>, only
+# the identifiers that carry this link's id. The attributes of a link can be written
+# through the API by whoever owns the link, and the lists of Azure hold every link's: a
+# name that is not this link's own is never imported, changed or destroyed.
+own_identifiers() {
+  jq -nc --argjson operations "$1" --argjson backends "$2" --arg link "$LINK_PART" --arg api "$API_NAME" '
+    {operations: [$operations[]? | strings | select(test("^" + $link + "-[a-z0-9]([a-z0-9-]{0,70}[a-z0-9])?$"))] | unique,
+     backends: [$backends[]? | strings | select(startswith($api + "-" + $link + "-") and (ltrimstr($api + "-" + $link + "-") | test("^[0-9]+$")))] | unique}'
+}
+
+# Prints the variables of the link module for <backends json> and <operations json>.
+link_vars() {
+  jq -n \
+    --arg subscription_id "$SUBSCRIPTION_ID" \
+    --arg resource_group_name "$RESOURCE_GROUP" \
+    --arg api_management_name "$APIM_NAME" \
+    --arg api_name "$API_NAME" \
+    --arg service_id "$SERVICE_ID" \
+    --arg link_id "$LINK_ID" \
+    --argjson backend_validate_certificate "$BACKEND_VALIDATE_CERTIFICATE" \
+    --argjson backends "$1" \
+    --argjson operations "$2" \
+    '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+      api_management_name: $api_management_name, api_name: $api_name, service_id: $service_id,
+      link_id: $link_id, backend_validate_certificate: $backend_validate_certificate,
+      backends: $backends, operations: $operations}'
+}
+
+# Prints one "<address>=<azure id>" per line for everything the link owns: what it stored
+# as its own (<managed json>, {operations, backends}) and what it asks for now
+# (<backends json>, <operations json>).
+link_imports() {
+  jq -rn --argjson managed "$1" --argjson backends "$2" --argjson operations "$3" \
+    --arg apim "$APIM_ID" --arg api "$API_ID" '
+    ((($managed.backends // []) + ($backends | keys)) | unique | .[]
+      | "azurerm_api_management_backend.this[\"\(.)\"]=\($apim)/backends/\(.)"),
+    ((($managed.operations // []) + [$operations[].id]) | unique | .[]
+      | "azurerm_api_management_api_operation.this[\"\(.)\"]=\($api)/operations/\(.)",
+        "azurerm_api_management_api_operation_policy.this[\"\(.)\"]=\($api)/operations/\(.)")'
+}

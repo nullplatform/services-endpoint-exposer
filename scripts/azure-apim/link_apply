@@ -1,0 +1,72 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# link create / update with INGRESS_TYPE=azure-apim: exposes the paths of the linking
+# application on the service's API. Each route becomes one operation per method, with a
+# policy that forwards it to the domain of its scope. Nothing is created in the cluster:
+# the gateway reaches the scope through the route the scope itself owns.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/azure-apim/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/azure-apim/lib/tofu"
+# shellcheck source=lib/api
+source "$SERVICE_PATH/scripts/azure-apim/lib/api"
+# shellcheck source=lib/arm
+source "$SERVICE_PATH/scripts/azure-apim/lib/arm"
+# shellcheck source=lib/link
+source "$SERVICE_PATH/scripts/azure-apim/lib/link"
+# shellcheck source=lib/routes
+source "$SERVICE_PATH/scripts/azure-apim/lib/routes"
+
+: "${LINK_ID:?LINK_ID is required}"
+validate_name
+API_URL=$(echo "$STORED" | jq -r '.api_url // empty')
+[ -n "$API_URL" ] || die "service $SERVICE_ID has no API yet; wait for its creation to finish"
+
+read_link
+# The routes this action carries, else the ones the link has.
+ROUTES_INPUT=$(echo "$CONTEXT" | jq -c --argjson link "$LINK" '
+  [.parameters.routes, .parameters.attributes.routes, $link.attributes.routes] | map(select(. != null)) | if length > 0 then .[0] else [] end')
+
+# Nothing here checks a caller's groups: a route that asks for them is refused instead of
+# published open.
+WITH_GROUPS=$(echo "$ROUTES_INPUT" | jq -r '[.[]? | objects | select((.groups // []) | length > 0) | .path // "?"] | join(", ")')
+[ -z "$WITH_GROUPS" ] ||
+  die "authorized groups are not supported with INGRESS_TYPE=azure-apim (routes: $WITH_GROUPS): access is controlled in API Management (subscriptions, products and policies). Remove the groups"
+
+set_link_part
+build_link "$ROUTES_INPUT" "$LINK_APPLICATION" "$LINK_DIMENSIONS"
+
+# What this link already has in Azure, by the id every operation and backend of a link
+# carries, and the operations of the other links, which its routes must not meet.
+EXISTING=$(list_operations) || die "could not check the routes against the operations of API $API_NAME; nothing was changed"
+assert_operations_free "$OPERATIONS" "$EXISTING" "$LINK_PART"
+
+echo "service=$SERVICE_ID link=$LINK_ID action=$ACTION_TYPE api=$API_NAME application=$LINK_APPLICATION routes=$(echo "$ROUTES" | jq 'length') operations=$(echo "$OPERATIONS" | jq 'length') backends=$(echo "$BACKENDS" | jq -c 'to_entries | map(.value)')"
+
+# Re-imported if the state was lost: what the link asks for now and what it already has.
+IMPORTS=()
+if [ "$ACTION_TYPE" != "create" ]; then
+  BACKEND_NAMES=$(list_backends) || die "could not list the backends of $APIM_NAME; nothing was changed"
+  OWN=$(own_identifiers "$(echo "$EXISTING" | jq -c '[.[].name]')" "$BACKEND_NAMES")
+  while IFS= read -r import; do
+    [ -n "$import" ] && IMPORTS+=("$import")
+  done < <(link_imports "$OWN" "$BACKENDS" "$OPERATIONS")
+fi
+
+run_tofu link "$SERVICE_ID/links/$LINK_ID" apply "$(link_vars "$BACKENDS" "$OPERATIONS")" ${IMPORTS[@]+"${IMPORTS[@]}"}
+
+# The same attributes the Istio workflows store on a link.
+ATTRS=$(jq -nc \
+  --argjson routes "$ROUTES" \
+  --arg api_url "$API_URL" \
+  --arg auth_type "$AUTH_TYPE" \
+  --argjson all "$ALL_METHODS" '
+  ($routes | map(.methods |= (if (. | sort) == ($all | sort) then ["ALL"] else . end))) as $r
+  | {routes: [$r[] | {path, methods, groups: [], scope,
+                      summary: ((.methods | join(", ")) + " | " + ($api_url | sub("^https?://"; "")) + .path)}],
+     auth_type: $auth_type,
+     endpoints: [$r[] | ($api_url | sub("^https?://"; "")) + .path],
+     summary: ($r | map((.methods | join(",")) + " " + .path) | join("; "))}')
+store_link_attributes "$ATTRS"
+echo "Link $LINK_ID exposes: $(echo "$ATTRS" | jq -r '.endpoints | join(", ")')"

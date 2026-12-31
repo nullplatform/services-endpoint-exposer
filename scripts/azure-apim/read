@@ -1,0 +1,10 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# read with INGRESS_TYPE=azure-apim: the stored state of the service, as the action results.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/azure-apim/lib/context"
+
+RESULTS=$(echo "$STORED" | jq -c '{domain_name, visibility, base_path, auth_type, api_url, api_name}')
+np service action update --results "$RESULTS" >/dev/null
+echo "$RESULTS"

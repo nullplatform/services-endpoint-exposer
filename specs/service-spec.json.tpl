@@ -33,6 +33,11 @@
                                 "scope": "#/properties/visibility"
                             }
                         ]
+                    },
+                    {
+                        "type": "Control",
+                        "label": "Base path",
+                        "scope": "#/properties/base_path"
                     }
                 ]
             },
@@ -51,6 +56,14 @@
                     "enum": ["public", "private"],
                     "default": "public",
                     "description": "public exposes the domain on the public gateway, private on the private one.",
+                    "editableOn": ["create"]
+                },
+                "base_path": {
+                    "type": "string",
+                    "title": "Base path",
+                    "pattern": "^/?[A-Za-z0-9]([A-Za-z0-9._/-]*[A-Za-z0-9])?/?$",
+                    "maxLength": 400,
+                    "description": "Path the paths of this service hang from on the domain, e.g. orders or sales/orders. Only for installations that expose through Azure API Management, where it is required: the service becomes one API of the gateway under this path. Leave empty otherwise.",
                     "editableOn": ["create"]
                 },
                 "routes": {

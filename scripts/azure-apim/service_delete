@@ -1,0 +1,31 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# delete with INGRESS_TYPE=azure-apim: refuses while applications are linked, then deletes
+# the API of the service (with its place in the product).
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/azure-apim/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/azure-apim/lib/tofu"
+
+validate_name
+
+"$SERVICE_PATH/scripts/azure-apim/check_active_links"
+
+# Destroying takes no setting of the API: the values below only satisfy the module. With
+# the state at hand the API is destroyed. After a lost state, or a create that failed
+# before storing anything, the import finds the API by its derived identifier (a no-op
+# when there is none). No link is left by now, so the API holds no operation.
+VARS=$(jq -n \
+  --arg subscription_id "$SUBSCRIPTION_ID" \
+  --arg resource_group_name "$RESOURCE_GROUP" \
+  --arg api_management_name "$APIM_NAME" \
+  --arg api_name "$API_NAME" \
+  --arg service_id "$SERVICE_ID" \
+  '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+    api_management_name: $api_management_name, api_name: $api_name, service_id: $service_id,
+    display_name: $api_name, path: $api_name}')
+
+run_tofu api "$SERVICE_ID/api" destroy "$VARS" \
+  "azurerm_api_management_api.this=$API_ID;rev=1"
+echo "Deleted API $API_NAME from $APIM_NAME"

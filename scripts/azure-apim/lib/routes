@@ -1,0 +1,167 @@
+#!/bin/bash
+# Sourced by link_apply, after lib/context and lib/api: turns the routes of a link into
+# what the link module takes.
+#
+# - The scope of each route: one of the linking application's own, looked up by slug among
+#   its scopes on every action (a scope may get another domain). A route that names none
+#   takes the application's scope in the link's dimensions, when that is unambiguous.
+# - The backends: one per scope the routes forward to, at the scope's domain.
+# - The operations: one per method of each route, each with an identifier derived from the
+#   link, the method and the path, so the same route keeps its operation across updates
+#   and an update after a lost state finds it again.
+# shellcheck disable=SC2034  # the variables are read by the scripts that source this file
+
+ALL_METHODS='["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"]'
+
+# The application id in <nrn>, or nothing.
+application_of() {
+  printf '%s' "$1" | jq -Rr 'capture("application=(?<id>[0-9]+)").id // ""'
+}
+
+# Prints <routes json> ([{path, methods?, scope?}]) checked and normalized as
+# [{path, methods, scope, template}]: methods in upper case with ALL expanded, template the
+# path as the gateway writes it (/orders/:id -> /orders/{id}). The form enforces the same
+# in the UI; this guards the API.
+normalize_routes() {
+  local routes="$1" invalid duplicated out
+  printf '%s' "$routes" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1 ||
+    die "the link has no routes: add at least one path"
+  invalid=$(printf '%s' "$routes" | jq -r --argjson all "$ALL_METHODS" '
+    def bad_segment($last):
+      (. == "." or . == "..")
+      or (test("[*]") and (. != "*" or ($last | not)))
+      or (test("[:{}]") and ((test("^:[A-Za-z0-9_-]+$") or test("^\\{[A-Za-z0-9_-]+\\}$")) | not));
+    [.[] | select(
+        (type != "object")
+        or ((.path | type) != "string")
+        or ((.path | test("^/[A-Za-z0-9_.:{}/*-]*$")) | not)
+        or (.path | test("//"))
+        or (.path | length > 300)
+        or ((.path | ltrimstr("/") | split("/")) as $s
+            | any(range(0; $s | length); . as $i | $s[$i] | bad_segment($i == ($s | length) - 1)))
+        or ((.methods // ["ALL"]) | (type != "array") or (length == 0)
+            or any(.[]; (tostring | ascii_upcase) as $m | ($m != "ALL") and (($all | index($m)) == null)))
+        or ((.scope // "") | (type != "string") or ((. != "") and (test("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$") | not)))
+      ) | tojson] | join("; ")') || die "could not read the routes"
+  [ -z "$invalid" ] ||
+    die "invalid route(s): $invalid. Each needs a path starting with / (for example /orders, /orders/:id or /files/*, with * only as the last segment and no '.' or '..' segment), methods among ALL, GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS, and optionally the slug of a scope"
+  out=$(printf '%s' "$routes" | jq -c --argjson all "$ALL_METHODS" '
+    [.[] | {
+      path,
+      methods: ((.methods // ["ALL"]) | map(tostring | ascii_upcase) | if index("ALL") then $all else unique end),
+      scope: (.scope // ""),
+      template: ("/" + (.path | ltrimstr("/") | split("/") | map(if startswith(":") then "{" + .[1:] + "}" else . end) | join("/")))
+    }]')
+  duplicated=$(printf '%s' "$out" | jq -r '
+    [.[] | (.template | gsub("\\{[^}]*\\}"; "{}") | ascii_downcase) as $t | .methods[] | "\(.) \($t)"]
+    | group_by(.) | map(select(length > 1) | .[0]) | join(", ")')
+  [ -z "$duplicated" ] || die "route(s) given more than once in this link: $duplicated"
+  printf '%s' "$out"
+}
+
+# Prints the scopes of application <id> that are not deleted, as a JSON array.
+application_scopes() {
+  local app="$1" out
+  out=$(np scope list --application-id "$app" --all --limit 200 --format json 2>&1) ||
+    die "could not list the scopes of application $app: $out"
+  printf '%s' "$out" | jq -c '
+    (if type == "array" then . elif type == "object" and (.results | type) == "array" then .results
+     else error("unexpected np scope list output") end)
+    | [.[] | select((.status // "" | IN("deleted", "deleting")) | not)]' ||
+    die "could not read the scopes of application $app"
+}
+
+# Prints the slug of the scope a route without one takes: the application's scope in the
+# link's <dimensions json>. A single active one is used, even next to inactive ones; with
+# no active one, a single inactive one. Anything else is refused: guessing could publish
+# the wrong scope.
+default_scope() {
+  local app="$1" scopes="$2" dimensions="$3" candidates active
+  candidates=$(printf '%s' "$scopes" | jq -c --argjson dims "$dimensions" '
+    [.[] | select(. as $scope | $dims | to_entries | all(.value == ($scope.dimensions // {})[.key]))
+     | {slug, status}]')
+  active=$(printf '%s' "$candidates" | jq -c 'map(select(.status == "active"))')
+  if [ "$(printf '%s' "$active" | jq 'length')" -eq 1 ]; then
+    printf '%s' "$active" | jq -r '.[0].slug'
+  elif [ "$(printf '%s' "$active" | jq 'length')" -eq 0 ] && [ "$(printf '%s' "$candidates" | jq 'length')" -eq 1 ]; then
+    printf '%s' "$candidates" | jq -r '.[0].slug'
+  elif [ "$(printf '%s' "$candidates" | jq 'length')" -eq 0 ]; then
+    die "application $app has no scope for dimensions $dimensions: create one, or name the scope on each route"
+  else
+    die "application $app has more than one scope for dimensions $dimensions: $(printf '%s' "$candidates" | jq -r 'map("\(.slug) (\(.status))") | join(", ")'). Name the scope on each route of the link"
+  fi
+}
+
+# Sets ROUTES (the normalized routes, each with its scope and scope_id), BACKENDS
+# ({identifier: url}) and OPERATIONS ([{id, method, path, backend}]) from <routes json>,
+# for the link (LINK_PART) of application <application id> in <dimensions json>.
+build_link() {
+  local routes="$1" app="$2" dimensions="$3"
+  local normalized scopes link_part fallback="" slug matches count domain scope_id resolved='[]' route
+  normalized=$(normalize_routes "$routes")
+  scopes=$(application_scopes "$app")
+  # shellcheck disable=SC2153  # set by set_link_part (lib/link)
+  link_part="$LINK_PART"
+
+  while IFS= read -r route; do
+    [ -n "$route" ] || continue
+    slug=$(printf '%s' "$route" | jq -r '.scope')
+    if [ -z "$slug" ]; then
+      [ -n "$fallback" ] || fallback=$(default_scope "$app" "$scopes" "$dimensions")
+      slug="$fallback"
+    fi
+    matches=$(printf '%s' "$scopes" | jq -c --arg slug "$slug" '[.[] | select(.slug == $slug)]')
+    count=$(printf '%s' "$matches" | jq 'length')
+    [ "$count" -gt 0 ] || die "application $app has no scope '$slug' (route $(printf '%s' "$route" | jq -r '.path'))"
+    [ "$count" -eq 1 ] ||
+      die "application $app has $count scopes '$slug' ($(printf '%s' "$matches" | jq -r '[.[].id | tostring] | join(", ")')); rename one of them"
+    domain=$(printf '%s' "$matches" | jq -r '.[0].domain // ""')
+    scope_id=$(printf '%s' "$matches" | jq -r '.[0].id | tostring')
+    [[ "$scope_id" =~ ^[0-9]+$ ]] || die "scope '$slug' has no numeric id ('$scope_id')"
+    [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] ||
+      die "scope '$slug' ($scope_id) has no domain yet ('$domain'); wait for its creation to finish"
+    resolved=$(jq -c --argjson all "$resolved" --arg slug "$slug" --arg id "$scope_id" \
+      --arg backend "$API_NAME-$link_part-$scope_id" --arg url "$BACKEND_SCHEME://$domain" \
+      '$all + [. + {scope: $slug, scope_id: $id, backend: $backend, url: $url}]' <<<"$route")
+  done < <(printf '%s' "$normalized" | jq -c '.[]')
+
+  ROUTES=$(printf '%s' "$resolved" | jq -c 'map({path, methods, scope, scope_id})')
+  BACKENDS=$(printf '%s' "$resolved" | jq -c 'map({key: .backend, value: .url}) | from_entries')
+  OPERATIONS='[]'
+  local method template backend name id
+  while IFS=$'\t' read -r method template backend; do
+    [ -n "$method" ] || continue
+    name=$(printf '%s' "$template" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/--*/-/g; s/^-*//' | cut -c1-40 | sed 's/-*$//')
+    id="$link_part-$(printf '%s' "$method" | tr '[:upper:]' '[:lower:]')-${name:-root}-$(printf '%s %s' "$method" "$template" | sha1_hex | cut -c1-8)"
+    OPERATIONS=$(jq -c --arg id "$id" --arg method "$method" --arg path "$template" --arg backend "$backend" \
+      '. + [{id: $id, method: $method, path: $path, backend: $backend}]' <<<"$OPERATIONS")
+  done < <(printf '%s' "$resolved" | jq -r '.[] | .template as $t | .backend as $b | .methods[] | "\(.)\t\($t)\t\($b)"')
+}
+
+# Stops when an operation of <operations json> could answer a request that an operation of
+# another link answers (<existing json>, [{name, method, template}]): same method, and
+# paths that meet. A parameter meets any segment and a final * any remainder, so with
+# /orders/{id} exposed by one link, /orders/pending of another would take part of its
+# requests: the gateway prefers the most specific path. Inside one link that is the
+# application's own choice; across links it is refused.
+assert_operations_free() {
+  local operations="$1" existing="$2" link_part="$3" conflicts
+  conflicts=$(jq -r --argjson existing "$existing" --arg own "$link_part-" '
+    def segments: ascii_downcase | sub("/+$"; "") | ltrimstr("/") | if . == "" then [] else split("/") end;
+    def parameter: test("^\\{.*\\}$");
+    def meet($a; $b):
+      def go($i):
+        if $a[$i] == "*" or $b[$i] == "*" then true
+        elif $i >= ($a | length) or $i >= ($b | length) then ($a | length) == ($b | length)
+        elif ($a[$i] | parameter) or ($b[$i] | parameter) or $a[$i] == $b[$i] then go($i + 1)
+        else false end;
+      go(0);
+    [.[] | . as $o | $existing[]
+      | select((.name | startswith($own)) | not)
+      | select(.method == ($o.method | ascii_upcase))
+      | select(meet($o.path | segments; .template | segments))
+      | "\($o.method) \($o.path) meets \(.template) (operation \(.name))"] | unique | join(", ")' <<<"$operations") ||
+    die "could not compare the routes with the operations of API $API_NAME"
+  [ -z "$conflicts" ] ||
+    die "another link already exposes on this API: $conflicts. Choose a path that cannot answer the same requests, or remove it from the other link first"
+}

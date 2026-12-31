@@ -1,0 +1,56 @@
+#!/bin/bash
+# INGRESS_TYPE=azure-apim. Stops a delete while applications are still linked: deleting the API would take the
+# paths they expose on it.
+set -euo pipefail
+
+: "${SERVICE_ID:?SERVICE_ID is required}"
+
+# Links belong to the linking applications, anywhere the service is visible. The list is
+# asked from the organization first, which sees every link. An agent's API key is granted
+# on its account and that list is rejected with 403 for it: then the list comes from the
+# account of the service, which holds every application that agent serves. Links made
+# from another account are not seen in that case (README, Security).
+SERVICE=$(np service read --id "$SERVICE_ID" --format json 2>&1) || {
+  echo "ERROR: could not read service $SERVICE_ID: $SERVICE" >&2
+  exit 1
+}
+ACCOUNT_NRN=$(printf '%s' "$SERVICE" |
+  jq -r '.entity_nrn // "" | capture("^(?<nrn>organization=[0-9]+:account=[0-9]+)").nrn // ""')
+if [ -z "$ACCOUNT_NRN" ]; then
+  echo "ERROR: could not resolve the account of service $SERVICE_ID from its NRN" >&2
+  exit 1
+fi
+
+list_links() {
+  np link list --nrn "$1" --show-descendants --service-id "$SERVICE_ID" --limit 200 --format json 2>&1
+}
+if ! LINKS=$(list_links "${ACCOUNT_NRN%%:account=*}"); then
+  # Only a refusal narrows the list: any other failure says nothing about the links.
+  case "$LINKS" in
+    *"status 403"*) ;;
+    *)
+      echo "ERROR: could not list the links of service $SERVICE_ID: $LINKS" >&2
+      exit 1
+      ;;
+  esac
+  echo "Links listed from $ACCOUNT_NRN: this credential cannot list them from the organization"
+  LINKS=$(list_links "$ACCOUNT_NRN") || {
+    echo "ERROR: could not list the links of service $SERVICE_ID under $ACCOUNT_NRN: $LINKS" >&2
+    exit 1
+  }
+fi
+LINKS=$(printf '%s' "$LINKS" | jq -c '.results // []')
+
+ACTIVE_LINKS=$(echo "$LINKS" | jq -c '[
+  .[] | select(.status as $s | ["archived", "archiving", "failed", "cancelled"] | index($s) | not)
+]')
+NUM_ACTIVE=$(echo "$ACTIVE_LINKS" | jq 'length')
+
+if [[ "$NUM_ACTIVE" -gt 0 ]]; then
+  echo "ERROR: service $SERVICE_ID still has $NUM_ACTIVE application link(s):" >&2
+  echo "$ACTIVE_LINKS" | jq -r '.[] | "  - link \(.id) [\(.status)] \(.name // .slug // "")"' >&2
+  echo "Unlink them before deleting the service." >&2
+  exit 1
+fi
+
+echo "No active links for service $SERVICE_ID"
