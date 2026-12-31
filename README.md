@@ -123,7 +123,7 @@ Auth configuration is resolved at **runtime from the agent's environment**, not 
 
 | Variable | Description | Example |
 |---|---|---|
-| `INGRESS_TYPE` | Must be `istio` | `istio` |
+| `INGRESS_TYPE` | `istio`, or `azure-apim` to expose through Azure API Management instead (see [Azure API Management](#azure-api-management-ingress_typeazure-apim)) | `istio` |
 
 #### Optional — global
 
@@ -331,6 +331,60 @@ module "agent" {
 - Workers don't inherit the agent's environment. If the sync needs `EXPOSER_SERVICE_SPECIFICATION_SLUG` (see above), set it in this patch's `env`.
 - The init container runs each time the worker pod is created. If GitHub can't be reached it fails and retries, the pod never becomes ready, and actions of the Containers scope can't run until the download succeeds. Mirror the release if the cluster has restricted egress.
 - After an agent restart, an existing worker Deployment is kept as it is. A changed patch applies when the agent renders the worker again: on the package's next action, or when the idle reaper recycles it.
+
+## Azure API Management (`INGRESS_TYPE=azure-apim`)
+
+The same service and the same link, exposed on an existing Azure API Management instance
+instead of the cluster's gateway. The developer fills the same forms; what changes is
+where the paths are published.
+
+| | `istio` | `azure-apim` |
+|---|---|---|
+| Service | A domain of the public or private gateway | One API of the instance, on a hostname of its gateway and under `base_path` |
+| Link | An `HTTPRoute` and its `AuthorizationPolicy` | One operation per method of each route, with a policy that forwards it to a backend |
+| Destination of a route | The Kubernetes Service of the scope | The domain of the scope: the gateway calls it as any client would |
+| Access control | `groups`, checked by Istio (`AUTH_TYPE`) | Subscriptions, products and policies of the instance; `AUTH_TYPE` must be `none` and a route with `groups` is refused |
+| Created in the cluster | Routes and policies | Nothing |
+| Tool | `kubectl` | OpenTofu (`tofu/azure-apim`) |
+
+- **Service.** `domain_name` must be a hostname the gateway already answers on (its own
+  or a custom domain of the instance), or the entry point set in `APIM_GATEWAY_URL`: the
+  gateway answers every API on every hostname, so the service does not create the domain.
+  `visibility` must be the gateway's (`private` for an instance in internal mode).
+  `base_path` is required and must not start or continue the path of another API.
+- **Link.** A route without a scope takes the application's scope in the link's
+  dimensions: its only active one, or its only one. A route may not answer the same
+  requests as a route of another link (`/orders/pending` meets `/orders/:id`).
+- **Ownership.** Every operation and backend of a link carries the link's id in its
+  identifier. An update and an unlink read from Azure what carries it and touch nothing
+  else; when Azure cannot be read, nothing is changed.
+- The service never creates, changes or deletes the instance, its products or its
+  subscriptions.
+
+### Install
+
+`specs/requirements/azure-apim` creates the worker's identity (AKS workload identity) and
+a custom role limited to APIs, operations, backends and product membership of one
+instance. Its `worker_service_account` output goes in the agent's
+`worker_service_accounts`. Then set on the worker of the package:
+
+| Variable | Description | Default |
+|---|---|---|
+| `INGRESS_TYPE` | `azure-apim` | `istio` |
+| `APIM_NAME` | The API Management instance | required |
+| `APIM_RESOURCE_GROUP` | Its resource group | `RESOURCE_GROUP` |
+| `APIM_SUBSCRIPTION_ID` | Its subscription, when it is not the worker's | the worker's |
+| `AZURE_SUBSCRIPTION_ID` | The worker's subscription | required |
+| `APIM_GATEWAY_URL` | An entry point in front of the gateway, accepted as a `domain_name` | none |
+| `APIM_SUBSCRIPTION_REQUIRED` | Whether calling the APIs takes a subscription key | `true` |
+| `APIM_PRODUCT` | Identifier of the product every API joins | none |
+| `APIM_BACKEND_SCHEME` | Scheme towards the domain of a scope | `https` |
+| `APIM_BACKEND_VALIDATE_CERTIFICATE` | Whether the gateway validates the scope's certificate | `true` |
+| `AZURE_TFSTATE_STORAGE_ACCOUNT`, `AZURE_TFSTATE_CONTAINER`, `AZURE_TFSTATE_RESOURCE_GROUP` | Where the OpenTofu state is kept. Without them it is a local file, lost with the worker and re-imported from Azure on the next action | local |
+
+An installation serves one ingress type: `INGRESS_TYPE` is set on the worker, not on a
+service. The `container-scope-override` is not needed: there are no routes in the cluster
+to keep in sync with deployments.
 
 ## How the package is published
 

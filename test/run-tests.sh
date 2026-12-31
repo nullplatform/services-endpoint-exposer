@@ -55,6 +55,8 @@ TEST_FILES=(
   "test_integration.bats"
   "test_link_model.bats"
   "test_path_utils.bats"
+  "test_azure_apim_service.bats"
+  "test_azure_apim_link.bats"
 )
 
 FAILED=0

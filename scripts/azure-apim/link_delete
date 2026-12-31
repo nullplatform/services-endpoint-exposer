@@ -1,0 +1,51 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# unlink with INGRESS_TYPE=azure-apim: removes the operations and the backends this link added to the service's API.
+# The other links of the API keep answering.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/azure-apim/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/azure-apim/lib/tofu"
+# shellcheck source=lib/arm
+source "$SERVICE_PATH/scripts/azure-apim/lib/arm"
+# shellcheck source=lib/link
+source "$SERVICE_PATH/scripts/azure-apim/lib/link"
+
+: "${LINK_ID:?LINK_ID is required}"
+validate_name
+set_link_part
+
+# What the link owns is read from Azure, by the id every operation and backend of a link
+# carries in its name: not from the link's attributes, which may be empty after an apply
+# that failed half way, or may name what belongs to another link. If Azure cannot be
+# read, nothing is removed and the unlink fails: a link reported as removed whose paths
+# still answer would be worse.
+OPERATION_NAMES=$(list_operations | jq -c '[.[].name]') ||
+  die "could not list the operations of API $API_NAME; nothing was removed"
+BACKEND_NAMES=$(list_backends) || die "could not list the backends of $APIM_NAME; nothing was removed"
+OWN=$(own_identifiers "$OPERATION_NAMES" "$BACKEND_NAMES")
+
+# Destroying takes no setting of the routes: the values below only name what is the
+# link's, so that after a lost state the imports find it again. With the state at hand,
+# everything in it is destroyed.
+BACKENDS=$(echo "$OWN" | jq -c '.backends | map({key: ., value: "https://deleted.invalid"}) | from_entries')
+[ "$(echo "$BACKENDS" | jq 'length')" -gt 0 ] || BACKENDS='{"deleted": "https://deleted.invalid"}'
+FIRST_BACKEND=$(echo "$BACKENDS" | jq -r 'keys[0]')
+OPERATIONS=$(echo "$OWN" | jq -c --arg backend "$FIRST_BACKEND" '.operations | map({id: ., method: "GET", path: "/", backend: $backend})')
+[ "$(echo "$OPERATIONS" | jq 'length')" -gt 0 ] || OPERATIONS=$(jq -nc --arg backend "$FIRST_BACKEND" '[{id: "deleted", method: "GET", path: "/", backend: $backend}]')
+
+IMPORTS=()
+while IFS= read -r import; do
+  [ -n "$import" ] && IMPORTS+=("$import")
+done < <(link_imports "$OWN" '{}' '[]')
+
+run_tofu link "$SERVICE_ID/links/$LINK_ID" destroy "$(link_vars "$BACKENDS" "$OPERATIONS")" ${IMPORTS[@]+"${IMPORTS[@]}"}
+# Confirmed in Azure: a link reported as removed whose paths still answer would be worse
+# than a failed unlink.
+LEFT_OPERATIONS=$(list_operations | jq -c '[.[].name]') || die "the unlink ran, but the operations of API $API_NAME could not be listed to confirm it; run the action again"
+LEFT_BACKENDS=$(list_backends) || die "the unlink ran, but the backends of $APIM_NAME could not be listed to confirm it; run the action again"
+LEFT=$(own_identifiers "$LEFT_OPERATIONS" "$LEFT_BACKENDS" | jq -r '(.operations + .backends) | join(", ")')
+[ -z "$LEFT" ] || die "the link still has resources in $APIM_NAME: $LEFT. Run the action again"
+
+echo "Link $LINK_ID removed: $(echo "$OWN" | jq '.operations | length') operation(s) and $(echo "$OWN" | jq '.backends | length') backend(s) of API $API_NAME"

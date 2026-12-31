@@ -1,0 +1,150 @@
+#!/bin/bash
+# Sourced by every azure-apim script: the action, the configuration of the installation and
+# the API of the service. With INGRESS_TYPE=azure-apim a service is one API of an existing
+# Azure API Management instance, published on the service's domain under its base path;
+# each link adds the paths of one application to it, as operations.
+# shellcheck disable=SC2034  # the variables are read by the scripts that source this file
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+# The notification lives in $NP_ACTION_CONTEXT, wrapped as {"notification": ...} and
+# sometimes single-quoted ($CONTEXT is replaced under --build-context); tests set $CONTEXT.
+CONTEXT=$(echo "${NP_ACTION_CONTEXT:-$CONTEXT}" | sed "s/^'//;s/'$//" | jq -c '.notification // .')
+
+# The agent passes NP_API_KEY; the np CLI reads NULLPLATFORM_API_KEY.
+if [ -n "${NP_API_KEY:-}" ] && [ -z "${NULLPLATFORM_API_KEY:-}" ]; then
+  export NULLPLATFORM_API_KEY="$NP_API_KEY"
+fi
+
+SERVICE_ID=$(echo "$CONTEXT" | jq -r '.service.id // empty')
+SERVICE_SLUG=$(echo "$CONTEXT" | jq -r '.service.slug // empty')
+ACTION_ID=$(echo "$CONTEXT" | jq -r '.id // empty')
+ACTION_TYPE=$(echo "$CONTEXT" | jq -r '.type // empty')
+LINK_ID=$(echo "$CONTEXT" | jq -r '.link.id // empty')
+[ -n "$SERVICE_ID" ] || die "service id missing from the action context"
+
+# --- Configuration of the installation: the worker's environment ---------------
+# The API Management instance is a prerequisite: set by the platform, never by a service.
+APIM_NAME="${APIM_NAME:-}"
+RESOURCE_GROUP="${APIM_RESOURCE_GROUP:-${RESOURCE_GROUP:-}}"
+# An entry point in front of the gateway (a custom domain is read from the instance).
+GATEWAY_URL="${APIM_GATEWAY_URL:-}"
+GATEWAY_URL="${GATEWAY_URL%/}"
+BACKEND_SCHEME="${APIM_BACKEND_SCHEME:-https}"
+BACKEND_VALIDATE_CERTIFICATE="${APIM_BACKEND_VALIDATE_CERTIFICATE:-true}"
+# Whether calling the APIs takes a subscription key, and the product they join: the
+# platform's choice for the whole installation, as AUTH_TYPE is with Istio.
+SUBSCRIPTION_REQUIRED="${APIM_SUBSCRIPTION_REQUIRED:-true}"
+PRODUCT="${APIM_PRODUCT:-}"
+
+# Authorized groups are enforced by the Istio policies of the other ingress type. Here
+# nothing would check them, so an installation that asks for them is refused.
+[ -z "${AUTH_TYPE:-}" ] || [ "$AUTH_TYPE" = "none" ] ||
+  die "AUTH_TYPE=$AUTH_TYPE is not supported with INGRESS_TYPE=azure-apim: access is controlled in API Management (subscriptions, products and policies); set AUTH_TYPE=none"
+AUTH_TYPE=none
+
+# Azure identity of the worker. The azurerm provider and backend read ARM_*; a nullplatform
+# Azure agent and the AKS workload identity webhook set AZURE_*. Two modes:
+# - workload identity: the webhook mounts a federated token and sets AZURE_FEDERATED_TOKEN_FILE,
+#   AZURE_CLIENT_ID (the managed identity) and AZURE_TENANT_ID. No secret is involved, and it
+#   wins when present, so a leftover client secret in the agent's environment is ignored.
+# - service principal: ARM_CLIENT_SECRET or AZURE_CLIENT_SECRET.
+if [ -n "${AZURE_FEDERATED_TOKEN_FILE:-}" ]; then
+  [ -r "$AZURE_FEDERATED_TOKEN_FILE" ] || die "AZURE_FEDERATED_TOKEN_FILE='$AZURE_FEDERATED_TOKEN_FILE' is not readable: is the worker pod labelled azure.workload.identity/use=true?"
+  AZURE_AUTH_MODE="workload identity"
+  # The webhook's client id is the federated identity's; an ARM_CLIENT_ID of another app would not match.
+  export ARM_CLIENT_ID="${AZURE_CLIENT_ID:-${ARM_CLIENT_ID:-}}"
+  export ARM_TENANT_ID="${AZURE_TENANT_ID:-${ARM_TENANT_ID:-}}"
+  export ARM_USE_OIDC=true
+  export ARM_OIDC_TOKEN_FILE_PATH="$AZURE_FEDERATED_TOKEN_FILE"
+  unset ARM_CLIENT_SECRET
+else
+  AZURE_AUTH_MODE="client secret"
+  export ARM_CLIENT_ID="${ARM_CLIENT_ID:-${AZURE_CLIENT_ID:-}}"
+  export ARM_TENANT_ID="${ARM_TENANT_ID:-${AZURE_TENANT_ID:-}}"
+  export ARM_CLIENT_SECRET="${ARM_CLIENT_SECRET:-${AZURE_CLIENT_SECRET:-}}"
+  [ -n "$ARM_CLIENT_SECRET" ] || die "no Azure credentials: label the worker pod for workload identity (AZURE_FEDERATED_TOKEN_FILE) or set ARM_CLIENT_SECRET (README, Azure API Management)"
+fi
+[ -n "$ARM_CLIENT_ID" ] || die "no Azure client id: set AZURE_CLIENT_ID or ARM_CLIENT_ID on the worker"
+[ -n "$ARM_TENANT_ID" ] || die "no Azure tenant: set AZURE_TENANT_ID or ARM_TENANT_ID on the worker"
+export AZURE_AUTH_MODE
+# The worker's subscription: where its OpenTofu state lives. The instance may be in another one.
+WORKER_SUBSCRIPTION_ID="${ARM_SUBSCRIPTION_ID:-${AZURE_SUBSCRIPTION_ID:-}}"
+export ARM_SUBSCRIPTION_ID="$WORKER_SUBSCRIPTION_ID"
+
+SUBSCRIPTION_ID="${APIM_SUBSCRIPTION_ID:-$WORKER_SUBSCRIPTION_ID}"
+
+[ -n "$APIM_NAME" ] || die "no API Management instance: set APIM_NAME on the worker (README, Azure API Management)"
+[ -n "$RESOURCE_GROUP" ] || die "no resource group: set APIM_RESOURCE_GROUP (or RESOURCE_GROUP) on the worker (README, Azure API Management)"
+[ -n "$SUBSCRIPTION_ID" ] || die "no Azure subscription: set AZURE_SUBSCRIPTION_ID or ARM_SUBSCRIPTION_ID on the worker"
+# Azure naming rules; all three end up in resource ids.
+[[ "$APIM_NAME" =~ ^[A-Za-z][A-Za-z0-9-]{0,48}[A-Za-z0-9]$ ]] || die "invalid API Management instance name '$APIM_NAME'"
+[[ "$RESOURCE_GROUP" =~ ^[-A-Za-z0-9._()]{1,90}$ ]] || die "invalid resource group name '$RESOURCE_GROUP'"
+[[ "$SUBSCRIPTION_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "invalid Azure subscription id '$SUBSCRIPTION_ID'"
+[ -z "$GATEWAY_URL" ] || [[ "$GATEWAY_URL" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || die "invalid gateway URL '$GATEWAY_URL' (APIM_GATEWAY_URL)"
+[[ "$BACKEND_SCHEME" =~ ^https?$ ]] || die "APIM_BACKEND_SCHEME must be https or http, got '$BACKEND_SCHEME'"
+[[ "$SUBSCRIPTION_REQUIRED" =~ ^(true|false)$ ]] || die "APIM_SUBSCRIPTION_REQUIRED must be true or false, got '$SUBSCRIPTION_REQUIRED'"
+[ -z "$PRODUCT" ] || [[ "$PRODUCT" =~ ^[A-Za-z0-9]([A-Za-z0-9_-]{0,254}[A-Za-z0-9])?$ ]] || die "invalid APIM_PRODUCT '$PRODUCT' (the product's identifier in the instance)"
+[[ "$BACKEND_VALIDATE_CERTIFICATE" =~ ^(true|false)$ ]] || die "APIM_BACKEND_VALIDATE_CERTIFICATE must be true or false, got '$BACKEND_VALIDATE_CERTIFICATE'"
+
+# --- The service's API ---------------------------------------------------------
+# On the service create, the settings come from the action parameters. Afterwards a
+# setting the action does not carry is read from the stored service.
+IS_SERVICE_CREATE=false
+if [ "$ACTION_TYPE" = "create" ] && [ -z "$LINK_ID" ]; then
+  IS_SERVICE_CREATE=true
+fi
+
+SERVICE_RAW=$(np service read --id "$SERVICE_ID" --format json) ||
+  die "could not read service $SERVICE_ID"
+SERVICE_NAME=$(echo "$SERVICE_RAW" | jq -r '.name // ""') ||
+  die "could not parse service $SERVICE_ID"
+SERVICE_NRN=$(echo "$SERVICE_RAW" | jq -r '.entity_nrn // ""')
+if [ "$IS_SERVICE_CREATE" = "true" ]; then
+  STORED='{}'
+else
+  STORED=$(echo "$SERVICE_RAW" | jq -c '.attributes // {}') ||
+    die "could not parse the attributes of service $SERVICE_ID"
+fi
+
+# A parameter of this action (flat or under .attributes), else the stored value.
+# Not `//` across the three: jq treats false as missing, so an explicit false would be lost.
+param() {
+  echo "$CONTEXT" | jq -c --arg k "$1" --argjson stored "$STORED" '
+    [.parameters[$k], .parameters.attributes[$k], $stored[$k]] | map(select(. != null)) | if length > 0 then .[0] else null end'
+}
+
+# The same, as text: nothing for a missing value.
+param_text() {
+  param "$1" | jq -r 'if . == null then "" else tostring end'
+}
+
+# Only what this action carries, as text: nothing when the action leaves the key out.
+action_param_text() {
+  echo "$CONTEXT" | jq -r --arg k "$1" '
+    [.parameters[$k], .parameters.attributes[$k]] | map(select(. != null)) | if length > 0 then .[0] | tostring else "" end'
+}
+
+# <slug>-<first 8 alphanumerics of the service id>: API identifiers are unique
+# in the instance, which several accounts may share, so the service id keeps them apart.
+# Always derived from the service, never read from its attributes, so every action reaches
+# the API its own create made and no other.
+slug_part=$(printf '%s' "$SERVICE_SLUG" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-*//' | cut -c1-40 | sed 's/-*$//')
+id_part=$(printf '%s' "$SERVICE_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+API_NAME="${slug_part:+$slug_part-}$id_part"
+
+APIM_ID="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.ApiManagement/service/$APIM_NAME"
+API_ID="$APIM_ID/apis/$API_NAME"
+
+export SERVICE_ID SERVICE_SLUG SERVICE_NAME SERVICE_NRN ACTION_ID ACTION_TYPE LINK_ID
+export APIM_NAME RESOURCE_GROUP SUBSCRIPTION_ID GATEWAY_URL BACKEND_SCHEME BACKEND_VALIDATE_CERTIFICATE
+export API_NAME APIM_ID API_ID
+
+# Validates the API identifier before it reaches tofu.
+validate_name() {
+  [[ "$API_NAME" =~ ^[a-z0-9]([a-z0-9-]{0,78}[a-z0-9])?$ ]] ||
+    die "invalid API identifier '$API_NAME' (1 to 80 lowercase letters, digits and dashes)"
+}

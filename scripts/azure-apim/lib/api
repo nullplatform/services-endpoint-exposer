@@ -1,0 +1,56 @@
+#!/bin/bash
+# Sourced after lib/context: guards what a service may ask for in an instance other teams
+# share: a base path that is well formed and free.
+# shellcheck disable=SC2034  # the variables are read by the scripts that source this file
+
+sha1_hex() {
+  if command -v sha1sum >/dev/null 2>&1; then sha1sum; else shasum -a 1; fi | cut -c1-40
+}
+
+# Prints <path> without the slashes around it, as the gateway stores an API's path.
+normalize_path() {
+  printf '%s' "$1" | sed -E 's#^/+##; s#/+$##'
+}
+
+# Fails when a segment of <path> is . or ..: a client or a proxy in front of the gateway
+# may resolve it, and the path the prefix and overlap guards compared is then not the
+# path requests arrive on.
+no_dot_segments() {
+  [[ "/$1/" != */./* ]] && [[ "/$1/" != */../* ]]
+}
+
+validate_path() {
+  [ -n "$1" ] || die "base_path is required with INGRESS_TYPE=azure-apim: the path the service's API takes in the gateway, for example orders or sales/orders/v1"
+  [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9._/-]*[A-Za-z0-9])?$ ]] && [[ "$1" != *//* ]] && [ "${#1}" -le 400 ] ||
+    die "invalid base_path '$1' (letters, digits, '.', '_', '-' and single '/', for example orders or sales/orders/v1)"
+  no_dot_segments "$1" || die "invalid base_path '$1': a segment cannot be '.' or '..'"
+}
+
+# Fails unless every segment of <prefix> opens <path>, segment by segment and ignoring
+# case as the gateway does: orders opens orders and orders/v1, not orders-v2.
+path_under() {
+  local path prefix
+  path=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  prefix=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+  [ "$path" = "$prefix" ] || [[ "$path" == "$prefix"/* ]]
+}
+
+# Stops unless <path> is clear of the APIs in <apis json> ([{name, path}]) that are not
+# this service's. The gateway refuses a path another API has, but takes one that is the
+# start of another, or continues it, and then sends each request to the longest match:
+# with orders published, orders/v1 would take part of its traffic, and with orders/v1
+# published, orders would take the rest of orders/*. Both are refused here. An API on the
+# root path (empty) matches every request by design and is not counted: it would rule out
+# every other API of the instance.
+assert_path_free() {
+  local path="$1" apis="$2" other name other_path conflicts=()
+  while IFS=$'\t' read -r name other_path; do
+    [ -n "$name" ] && [ -n "$other_path" ] || continue
+    other=$(normalize_path "$other_path")
+    if path_under "$path" "$other" || path_under "$other" "$path"; then
+      conflicts+=("'$other' (API $name)")
+    fi
+  done < <(printf '%s' "$apis" | jq -r --arg own "$API_NAME" '.[] | select((.name | ascii_downcase) != ($own | ascii_downcase)) | "\(.name)\t\(.path)"')
+  [ "${#conflicts[@]}" -eq 0 ] ||
+    die "the base path '$path' overlaps the path of another API of $APIM_NAME: $(printf '%s, ' "${conflicts[@]}" | sed 's/, $//'). The gateway would send part of one API's requests to the other; choose a path that neither starts nor continues one in use"
+}

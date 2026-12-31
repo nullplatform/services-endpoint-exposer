@@ -1,0 +1,4 @@
+steps:
+  - name: "delete api"
+    type: script
+    file: "$SERVICE_PATH/scripts/azure-apim/service_delete"

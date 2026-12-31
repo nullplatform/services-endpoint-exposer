@@ -1,0 +1,113 @@
+#!/bin/bash
+# Sourced by the azure-apim scripts: runs an OpenTofu module of tofu/azure-apim (api or link).
+#
+#   run_tofu <module> <state key> <apply|destroy> <vars json> [<address>=<azure id> ...]
+#
+# The module is copied to a per-action directory, so concurrent actions of different
+# services never share a .terraform directory or a state file.
+#
+# State: an Azure Storage container when AZURE_TFSTATE_STORAGE_ACCOUNT and
+# AZURE_TFSTATE_CONTAINER are set; otherwise a local file per service under
+# $SERVICE_PATH/output/state, which the worker loses when its pod goes.
+#
+# The <address>=<azure id> pairs are imported when missing from the state before the
+# run, so an update, delete or unlink still finds its resources after a lost local state.
+# Never pass them on a create: importing would adopt an instance someone else owns
+# under the same name.
+#
+# TOFU_FORBID_REPLACE lists resource addresses (space-separated) an apply must never
+# delete: it plans first and refuses when the plan destroys one of them. Operations and the
+# product link come and go with an update; the API itself must stay, or its public URL
+# would stop answering while Azure recreates it.
+
+ensure_tofu() {
+  # The worker image bakes OpenTofu in (Dockerfile). Anywhere else, install it first.
+  command -v tofu >/dev/null 2>&1 || die "tofu not found: run the packaged worker image, or install OpenTofu"
+}
+
+run_tofu() {
+  local module="$1" state_key="$2" tofu_action="$3" vars="$4"
+  shift 4
+  ensure_tofu
+
+  local work="$SERVICE_PATH/output/work/${SERVICE_ID}/${ACTION_ID:-local}/$module"
+  rm -rf "$work"
+  mkdir -p "$work"
+  cp "$SERVICE_PATH/tofu/azure-apim/$module"/*.tf "$work/"
+  # The providers are the ones the repository locked, by hash: init refuses any other.
+  cp "$SERVICE_PATH/tofu/azure-apim/$module/.terraform.lock.hcl" "$work/" ||
+    die "tofu/azure-apim/$module has no .terraform.lock.hcl: the providers cannot be verified"
+  echo "$vars" >"$work/terraform.tfvars.json"
+  chmod 600 "$work/terraform.tfvars.json"
+
+  local init_args=(-input=false -no-color -lockfile=readonly)
+  if [ -n "${AZURE_TFSTATE_STORAGE_ACCOUNT:-}" ] && [ -n "${AZURE_TFSTATE_CONTAINER:-}" ]; then
+    printf 'terraform {\n  backend "azurerm" {}\n}\n' >"$work/backend.tf"
+    init_args+=(
+      "-backend-config=resource_group_name=${AZURE_TFSTATE_RESOURCE_GROUP:-$RESOURCE_GROUP}"
+      "-backend-config=storage_account_name=$AZURE_TFSTATE_STORAGE_ACCOUNT"
+      "-backend-config=container_name=$AZURE_TFSTATE_CONTAINER"
+      "-backend-config=key=endpoint-exposer/azure-apim/$state_key.tfstate"
+      # Blobs through Entra ID: the worker holds Storage Blob Data Contributor on the
+      # container, not the account's access keys (listKeys) the default would fetch.
+      "-backend-config=use_azuread_auth=true"
+    )
+    if [ "${AZURE_AUTH_MODE:-}" = "workload identity" ]; then
+      init_args+=(
+        "-backend-config=use_oidc=true"
+        "-backend-config=oidc_token_file_path=$AZURE_FEDERATED_TOKEN_FILE"
+      )
+    fi
+    echo "State: azurerm $AZURE_TFSTATE_STORAGE_ACCOUNT/$AZURE_TFSTATE_CONTAINER endpoint-exposer/azure-apim/$state_key.tfstate (${AZURE_AUTH_MODE:-client secret})"
+  else
+    local state_file="$SERVICE_PATH/output/state/$state_key.tfstate"
+    mkdir -p "$(dirname "$state_file")"
+    printf 'terraform {\n  backend "local" {}\n}\n' >"$work/backend.tf"
+    init_args+=("-backend-config=path=$state_file")
+    echo "State: local file $state_file (lost with the worker; set AZURE_TFSTATE_* for anything beyond a trial)"
+  fi
+
+  tofu -chdir="$work" init "${init_args[@]}"
+
+  local pair addr id in_state out
+  in_state=$(tofu -chdir="$work" state list 2>/dev/null || true)
+  for pair in "$@"; do
+    addr="${pair%%=*}"
+    id="${pair#*=}"
+    if ! grep -qxF "$addr" <<<"$in_state"; then
+      if out=$(tofu -chdir="$work" import -no-color -input=false "$addr" "$id" 2>&1); then
+        echo "Imported into the state: $addr"
+      elif grep -qiE 'Cannot import non-existent remote object|Configuration for import target does not exist|resource address .* does not exist in the configuration' <<<"$out"; then
+        # Nothing to adopt: the resource is not in Azure, or this run no longer asks for it.
+        # What a run leaves behind is checked by its caller once it ends.
+        echo "Not imported (absent in Azure, or no longer in the configuration): $addr"
+      else
+        # Anything else (no rights, throttling, a network error) says nothing about the
+        # resource: going on would create or destroy without it in the state.
+        echo "ERROR: could not import $addr; nothing was changed:" >&2
+        printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -5 >&2
+        exit 1
+      fi
+    fi
+  done
+
+  if [ "$tofu_action" = "apply" ] && [ -n "${TOFU_FORBID_REPLACE:-}" ]; then
+    tofu -chdir="$work" plan -input=false -no-color -out=plan.tfplan
+    local destroyed
+    destroyed=$(tofu -chdir="$work" show -json plan.tfplan |
+      jq -r --arg protected "$TOFU_FORBID_REPLACE" '($protected | split(" ")) as $p
+        | [.resource_changes[]? | select(.change.actions | index("delete")) | .address
+           | select(. as $a | $p | index($a))] | join(", ")')
+    if [ -n "$destroyed" ]; then
+      echo "ERROR: this change would destroy and recreate: $destroyed" >&2
+      echo "       Azure cannot apply it in place, and the API would stop answering on its" >&2
+      echo "       public URL meanwhile. Revert the change, or create a new service." >&2
+      exit 1
+    fi
+    tofu -chdir="$work" apply -auto-approve -input=false -no-color plan.tfplan
+  else
+    tofu -chdir="$work" "$tofu_action" -auto-approve -input=false -no-color
+  fi
+  TOFU_WORK_DIR="$work"
+  export TOFU_WORK_DIR
+}

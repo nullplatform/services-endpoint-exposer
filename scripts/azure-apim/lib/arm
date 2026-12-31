@@ -1,0 +1,108 @@
+#!/bin/bash
+# Sourced after lib/context: reads from Azure Resource Manager what the
+# OpenTofu module cannot list, with the identity the worker runs as. The image ships no
+# azure-cli: a token and curl. Nothing here writes to Azure.
+
+# Prints an Azure Resource Manager access token: workload identity when the federated
+# token is there, else the client secret, as lib/context chose. The token and the secret
+# travel on stdin, never in a command line, and are never printed to the log.
+arm_token() {
+  local authority response token
+  authority="${AZURE_AUTHORITY_HOST:-https://login.microsoftonline.com/}"
+  authority="${authority%/}"
+  if [ "${AZURE_AUTH_MODE:-}" = "workload identity" ]; then
+    response=$(curl -sS -X POST \
+      --data-urlencode "client_id=$ARM_CLIENT_ID" \
+      --data-urlencode "scope=https://management.azure.com/.default" \
+      --data-urlencode "grant_type=client_credentials" \
+      --data-urlencode "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" \
+      --data-urlencode "client_assertion@$AZURE_FEDERATED_TOKEN_FILE" \
+      "$authority/$ARM_TENANT_ID/oauth2/v2.0/token") || return 1
+  else
+    response=$(printf '%s' "$ARM_CLIENT_SECRET" | curl -sS -X POST \
+      --data-urlencode "client_id=$ARM_CLIENT_ID" \
+      --data-urlencode "scope=https://management.azure.com/.default" \
+      --data-urlencode "grant_type=client_credentials" \
+      --data-urlencode "client_secret@-" \
+      "$authority/$ARM_TENANT_ID/oauth2/v2.0/token") || return 1
+  fi
+  token=$(printf '%s' "$response" | jq -r '.access_token // empty' 2>/dev/null) || token=""
+  if [ -z "$token" ]; then
+    echo "ERROR: could not get an Azure token for client $ARM_CLIENT_ID: $(printf '%s' "$response" | jq -r '.error_description // .error // "no access_token in the response"' 2>/dev/null | head -1)" >&2
+    return 1
+  fi
+  printf '%s' "$token"
+}
+
+# Prints the items of the Resource Manager list at <path under the instance> as one JSON
+# array, following the pages of the list. <what> names it in the errors. On failure,
+# prints why on stderr and returns 1.
+arm_list() {
+  local path="$1" what="$2" token url page all='[]' pages=0
+  token=$(arm_token) || return 1
+  url="https://management.azure.com$APIM_ID/$path?api-version=2022-08-01"
+  while [ -n "$url" ]; do
+    # Only Resource Manager gets the token, whatever a page says the next one is.
+    if [[ "$url" != https://management.azure.com/* ]]; then
+      echo "ERROR: the list of $what of $APIM_NAME continues outside Azure Resource Manager: $url" >&2
+      return 1
+    fi
+    pages=$((pages + 1))
+    if [ "$pages" -gt 200 ]; then
+      echo "ERROR: the list of $what of $APIM_NAME does not end" >&2
+      return 1
+    fi
+    page=$(printf 'Authorization: Bearer %s\n' "$token" | curl -sS --fail-with-body -H @- "$url") || {
+      echo "ERROR: could not list the $what of $APIM_NAME: $(printf '%s' "$page" | jq -r '.error.message // .error.code // "request failed"' 2>/dev/null | head -1)" >&2
+      return 1
+    }
+    all=$(jq -c --argjson all "$all" '
+      if (.value | type) != "array" then error("no value") else . end | $all + .value' <<<"$page" 2>/dev/null) || {
+      echo "ERROR: unexpected answer listing the $what of $APIM_NAME" >&2
+      return 1
+    }
+    url=$(jq -r '.nextLink // ""' <<<"$page")
+  done
+  printf '%s' "$all"
+}
+
+# Prints what a service is checked against: {hostnames: [the hostnames the gateway answers
+# on, in lower case], internal: whether the instance only answers inside its network}.
+instance_info() {
+  local token body
+  token=$(arm_token) || return 1
+  body=$(printf 'Authorization: Bearer %s\n' "$token" | curl -sS --fail-with-body -H @- "https://management.azure.com$APIM_ID?api-version=2022-08-01") || {
+    echo "ERROR: could not read the instance $APIM_NAME: $(printf '%s' "$body" | jq -r '.error.message // .error.code // "request failed"' 2>/dev/null | head -1)" >&2
+    return 1
+  }
+  jq -ce '{
+    hostnames: ([(.properties.gatewayUrl // "" | sub("^https?://"; "") | sub("/.*$"; "")),
+                 (.properties.hostnameConfigurations[]? | select((.type // "") == "Proxy") | .hostName // "")]
+                | map(ascii_downcase | select(. != "")) | unique),
+    internal: ((.properties.virtualNetworkType // "None") == "Internal")
+  } | if (.hostnames | length) == 0 then error("no hostnames") else . end' <<<"$body" 2>/dev/null || {
+    echo "ERROR: unexpected answer reading the instance $APIM_NAME" >&2
+    return 1
+  }
+}
+
+# Prints every API of the instance as a JSON array of {name, path}.
+list_apis() {
+  local all
+  all=$(arm_list apis APIs) || return 1
+  jq -c '[.[] | {name: (.name // "" | split(";")[0]), path: (.properties.path // "")}]' <<<"$all"
+}
+
+# Prints every operation of the service's API as a JSON array of {name, method, template}.
+list_operations() {
+  local all
+  all=$(arm_list "apis/$API_NAME/operations" "operations of API $API_NAME") || return 1
+  jq -c '[.[] | {name: (.name // ""), method: (.properties.method // "" | ascii_upcase), template: (.properties.urlTemplate // "")}]' <<<"$all"
+}
+
+# Prints the name of every backend of the instance as a JSON array.
+list_backends() {
+  local all
+  all=$(arm_list backends backends) || return 1
+  jq -c '[.[] | .name // "" | select(. != "")]' <<<"$all"
+}
